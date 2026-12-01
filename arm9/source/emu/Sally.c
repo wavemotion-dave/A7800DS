@@ -34,8 +34,13 @@ uint sally_s __attribute__((section(".dtcm"))) = 0;
 static PCUnion sally_pc      __attribute__((section(".dtcm"))) = {0};
 static PCUnion sally_address __attribute__((section(".dtcm")));
 static uint sally_cyclesX4   __attribute__((section(".dtcm")));
+byte last_illegal_opcode     __attribute__((section(".dtcm"))) = 0;
 
-byte last_illegal_opcode = 0;
+// Lazy N/Z: sally_p only holds C,V,D,I,B,T.  The N and Z flags live in sally_nz:
+//   Z = ((sally_nz & 0xFF) == 0)      N = ((sally_nz & 0x180) != 0)
+// For almost every instruction sally_nz is simply the result byte (0..255), so bit 7 is N.
+// Bit 8 only exists so BIT/PLP/RTI can express N and Z independently of each other.
+static uint sally_nz         __attribute__((section(".dtcm"))) = 1;
 
 #define _fC 0x01
 #define _fZ 0x02
@@ -51,12 +56,12 @@ typedef struct {
   word L;
 } Vector;
 
-static const Vector SALLY_RES = {65533, 65532};
-static const Vector SALLY_NMI = {65531, 65530};
-static const Vector SALLY_IRQ = {65535, 65534}; 
+static const Vector SALLY_RES __attribute__((section(".dtcm"))) = {65533, 65532};
+static const Vector SALLY_NMI __attribute__((section(".dtcm"))) = {65531, 65530};
+static const Vector SALLY_IRQ __attribute__((section(".dtcm"))) = {65535, 65534}; 
 
 // Cycle table assumes jump is taken - the Sally_Branch() handler will back off 4 cycles if needed
-static uint SALLY_CYCLESX4[256] __attribute__((section(".dtcm"))) = 
+static byte SALLY_CYCLESX4[256] __attribute__((section(".dtcm"))) = 
 {
 	7*4,6*4,0*4,0*4,0*4,3*4,5*4,0*4,3*4,2*4,2*4,2*4,0*4,4*4,6*4,0*4,    //00
 	3*4,5*4,0*4,0*4,0*4,4*4,6*4,0*4,2*4,4*4,0*4,0*4,0*4,4*4,7*4,0*4,    //10
@@ -83,16 +88,17 @@ static uint SALLY_CYCLESX4[256] __attribute__((section(".dtcm"))) =
 // ----------------------------------------------------------------------------
 // Push
 // ----------------------------------------------------------------------------
-static inline void sally_Push(byte data) 
+static inline __attribute__((always_inline)) void sally_Push(byte data) 
 {
   memory_Write(sally_s | 256, data); // This could also write one of the mirrors...
+  //memory_ram[sally_s | 256] = data;
   sally_s--;
 }
 
 // ----------------------------------------------------------------------------
 // Pop
 // ----------------------------------------------------------------------------
-static inline byte sally_Pop( ) 
+static inline __attribute__((always_inline)) byte sally_Pop( ) 
 {
   sally_s++;
   return memory_ram[sally_s | 256];
@@ -101,44 +107,64 @@ static inline byte sally_Pop( )
 // ----------------------------------------------------------------------------
 // Flags
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline)) void sally_Flags(byte data) 
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_Flags(byte data) 
 {
-  sally_p = (sally_p & ~(_fN | _fZ)) | (data ? (data & _fN) : _fZ);
+  sally_nz = data;   // byte parameter guarantees a clean 0..255 value
 }
 
-static inline __attribute__((always_inline)) void sally_FlagsFastCmp(byte data)   // For faster compare handling...
+// CMP/CPX/CPY: C = (reg >= data), N/Z come from the difference
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_Compare(byte reg, byte data)
 {
-  sally_p = (sally_p & ~(_fN | _fZ | _fC)) | (data ? (data & _fN) : (_fZ | _fC));
+  sally_p  = (sally_p & ~_fC) | (reg >= data);
+  sally_nz = (byte)(reg - data);
 }
+
+// Rebuild the real P register (only needed for PHP/BRK/NMI)
+static inline __attribute__((always_inline)) uint sally_GetP(void)
+{
+  uint nz = sally_nz;
+  return (sally_p & ~(_fN | _fZ)) | ((nz & 0x180) ? _fN : 0) | ((nz & 0xFF) ? 0 : _fZ);
+}
+
+// Load a real P register (PLP/RTI) - exact for every combination of N and Z
+static inline __attribute__((always_inline)) void sally_SetP(uint v)
+{
+  sally_p  = v & ~(_fN | _fZ);
+  sally_nz = ((v & _fN) ? 0x100 : 0) | ((v & _fZ) ? 0 : 1);
+}
+
 
 // ----------------------------------------------------------------------------
 // Branch
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline)) void sally_Branch(byte branch) 
+static inline __attribute__((always_inline)) void sally_Branch(uint branch)
 {
-  if (likely(branch))
-  {
-    uint carry = sally_pc.w;
-    sally_pc.w += (signed char)sally_address.b.l;
-    if ((carry ^ sally_pc.w) & 0x100) sally_cyclesX4 += 4;  // Add an extra 4 cycles if we've crossed a page boundary
-  }
-  else // 95% of the time, the branch is not taken... so we've built into the cycle table the assumption the branch was taken and we back off 4 cycles if not
-  {
-      sally_cyclesX4 -= 4;
-  }
+    if (likely(branch))
+    {
+        s32 offset = (signed char)sally_address.b.l;
+        u32 oldpc = sally_pc.w;
+
+        sally_pc.w = oldpc + offset;
+
+        sally_cyclesX4 += 4 + ((((oldpc ^ sally_pc.w) & 0x100) != 0) << 2);
+    }
+    else
+    {
+        sally_cyclesX4 -= 4;
+    }
 }
 
 // ----------------------------------------------------------------------------
 // Delay
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline)) void sally_Delay(byte delta) {
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_Delay(byte delta) {
   if (((word)sally_address.b.l + (word)delta) & 0xFF00) sally_cyclesX4 += 4;
 }
 
 // ----------------------------------------------------------------------------
 // Absolute
 // ----------------------------------------------------------------------------
-static inline void sally_Absolute( ) {
+static inline __attribute__((always_inline)) void sally_Absolute( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.h = memory_Read_Fast(sally_pc.w++);
 }
@@ -146,7 +172,7 @@ static inline void sally_Absolute( ) {
 // ----------------------------------------------------------------------------
 // AbsoluteX
 // ----------------------------------------------------------------------------
-static inline void sally_AbsoluteX( ) {
+static inline __attribute__((always_inline)) void sally_AbsoluteX( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.h = memory_Read_Fast(sally_pc.w++);
   sally_address.w += sally_x;
@@ -155,7 +181,7 @@ static inline void sally_AbsoluteX( ) {
 // ----------------------------------------------------------------------------
 // AbsoluteY
 // ----------------------------------------------------------------------------
-static inline void sally_AbsoluteY( ) {
+static inline __attribute__((always_inline)) void sally_AbsoluteY( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.h = memory_Read_Fast(sally_pc.w++);
   sally_address.w += sally_y;
@@ -164,14 +190,14 @@ static inline void sally_AbsoluteY( ) {
 // ----------------------------------------------------------------------------
 // Immediate
 // ----------------------------------------------------------------------------
-static inline void sally_Immediate( ) {
+static inline __attribute__((always_inline)) void sally_Immediate( ) {
   sally_address.w = sally_pc.w++;
 }
 
 // ----------------------------------------------------------------------------
 // Indirect
 // ----------------------------------------------------------------------------
-static inline void sally_Indirect( ) {
+static inline __attribute__((always_inline)) void sally_Indirect( ) {
   lpair base;
   base.w = memory_Read_Fast(sally_pc.w++);
   base.b.h = memory_Read_Fast(sally_pc.w++);
@@ -182,7 +208,7 @@ static inline void sally_Indirect( ) {
 // ----------------------------------------------------------------------------
 // IndirectX
 // ----------------------------------------------------------------------------
-static inline void sally_IndirectX( ) {
+static inline __attribute__((always_inline)) void sally_IndirectX( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++) + sally_x;
   sally_address.b.h = memory_Read_Fast(sally_address.b.l + 1);
   sally_address.b.l = memory_Read_Fast(sally_address.b.l);
@@ -191,7 +217,7 @@ static inline void sally_IndirectX( ) {
 // ----------------------------------------------------------------------------
 // IndirectY
 // ----------------------------------------------------------------------------
-static inline void sally_IndirectY( ) {
+static inline __attribute__((always_inline)) void sally_IndirectY( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.h = memory_Read_Fast(sally_address.b.l + 1);
   sally_address.b.l = memory_Read_Fast(sally_address.b.l);
@@ -201,21 +227,21 @@ static inline void sally_IndirectY( ) {
 // ----------------------------------------------------------------------------
 // Relative
 // ----------------------------------------------------------------------------
-static inline void sally_Relative( ) {
+static inline __attribute__((always_inline)) void sally_Relative( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
 }
 
 // ----------------------------------------------------------------------------
 // Zero Page
 // ----------------------------------------------------------------------------
-static inline void sally_ZeroPage( ) {
+static inline __attribute__((always_inline)) void sally_ZeroPage( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
 }
 
 // ----------------------------------------------------------------------------
 // ZeroPageX
 // ----------------------------------------------------------------------------
-static inline void sally_ZeroPageX( ) {
+static inline __attribute__((always_inline)) void sally_ZeroPageX( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.l += sally_x;
 }
@@ -223,7 +249,7 @@ static inline void sally_ZeroPageX( ) {
 // ----------------------------------------------------------------------------
 // ZeroPageY
 // ----------------------------------------------------------------------------
-static inline void sally_ZeroPageY( ) {
+static inline __attribute__((always_inline)) void sally_ZeroPageY( ) {
   sally_address.w = memory_Read_Fast(sally_pc.w++);
   sally_address.b.l += sally_y;
 }
@@ -231,7 +257,7 @@ static inline void sally_ZeroPageY( ) {
 // ----------------------------------------------------------------------------
 // ADC
 // ----------------------------------------------------------------------------
-static void sally_ADC( ) {
+ITCM_CODE static void sally_ADC( ) {
   byte data = memory_Read(sally_address.w);
   if(sally_p & _fD) {
     word al = (sally_a & 15) + (data & 15) + (sally_p & _fC);
@@ -242,19 +268,10 @@ static void sally_ADC( ) {
       ah++;
     }
 
-    if(!(sally_a + data + (sally_p & _fC))) {
-      sally_p |= _fZ;
-    }
-    else {
-      sally_p &= ~_fZ;
-    }
+    uint nz = (sally_a + data + (sally_p & _fC)) ? 1 : 0;   // Z (same test as before)
 
-    if((ah & 8) != 0) {
-      sally_p |= _fN;      
-    }
-    else {
-      sally_p &= ~_fN;
-    }
+    if((ah & 8) != 0) nz |= 0x100;                           // N
+    sally_nz = nz;
 
     if(~(sally_a ^ data) & ((ah << 4) ^ sally_a) & 128) {
       sally_p |= _fV;
@@ -302,7 +319,7 @@ static void sally_ADC( ) {
 // ----------------------------------------------------------------------------
 // AND
 // ----------------------------------------------------------------------------
-static inline void sally_AND( ) {
+static inline __attribute__((always_inline)) void sally_AND( ) {
   sally_a &= memory_Read(sally_address.w);
   sally_Flags(sally_a);
 }
@@ -310,7 +327,7 @@ static inline void sally_AND( ) {
 // ----------------------------------------------------------------------------
 // ASLA
 // ----------------------------------------------------------------------------
-static inline void sally_ASLA( ) {
+static inline __attribute__((always_inline)) void sally_ASLA( ) {
   if(sally_a & 128) {
     sally_p |= _fC;
   }
@@ -325,7 +342,7 @@ static inline void sally_ASLA( ) {
 // ----------------------------------------------------------------------------
 // ASL
 // ----------------------------------------------------------------------------
-static inline void sally_ASL( ) {
+static inline __attribute__((always_inline)) void sally_ASL( ) {
   byte data = memory_Read(sally_address.w);
     
   if(data & 128) {
@@ -343,70 +360,64 @@ static inline void sally_ASL( ) {
 // ----------------------------------------------------------------------------
 // BCC
 // ----------------------------------------------------------------------------
-static inline void sally_BCC( ) {
+static inline __attribute__((always_inline)) void sally_BCC( ) {
   sally_Branch(!(sally_p & _fC));
 }
 
 // ----------------------------------------------------------------------------
 // BCS
 // ----------------------------------------------------------------------------
-static inline void sally_BCS( ) {
+static inline __attribute__((always_inline)) void sally_BCS( ) {
   sally_Branch(sally_p & _fC);
 }
 
 // ----------------------------------------------------------------------------
 // BEQ
 // ----------------------------------------------------------------------------
-static inline void sally_BEQ( ) {
-  sally_Branch(sally_p & _fZ);
+static inline __attribute__((always_inline)) void sally_BEQ( ) {
+  sally_Branch(!(sally_nz & 0xFF));
 }
 
 // ----------------------------------------------------------------------------
 // BIT
 // ----------------------------------------------------------------------------
-static inline void sally_BIT( ) {
+static inline __attribute__((always_inline)) void sally_BIT( ) {
   byte data = memory_Read(sally_address.w);
-  sally_p &= ~(_fV | _fN | _fZ);
-    
-  if(!(data & sally_a)) 
-  {
-    sally_p |= _fZ;
-  }
-  sally_p |= data & _fV;
-  sally_p |= data & _fN;
+  sally_p  = (sally_p & ~_fV) | (data & _fV);
+  sally_nz = ((data & sally_a) ? 1 : 0) | ((data & _fN) << 1);   // Z from data&A, N (bit 8) from data bit 7
 }
 
 // ----------------------------------------------------------------------------
 // BMI
 // ----------------------------------------------------------------------------
-static inline void sally_BMI( ) {
-  sally_Branch(sally_p & _fN);
+static inline __attribute__((always_inline)) void sally_BMI( ) {
+  sally_Branch(sally_nz & 0x180);
 }
 
 // ----------------------------------------------------------------------------
 // BNE
 // ----------------------------------------------------------------------------
-static inline void sally_BNE( ) {
-  sally_Branch(!(sally_p & _fZ));
+static inline __attribute__((always_inline)) void sally_BNE( ) {
+  sally_Branch(sally_nz & 0xFF);
 }
 
 // ----------------------------------------------------------------------------
 // BPL
 // ----------------------------------------------------------------------------
-static inline void sally_BPL( ) {
-  sally_Branch(!(sally_p & _fN));
+static inline __attribute__((always_inline)) void sally_BPL( ) {
+  sally_Branch(!(sally_nz & 0x180));
 }
 
 // ----------------------------------------------------------------------------
 // BRK
 // ----------------------------------------------------------------------------
-static inline void sally_BRK( ) {
+static inline __attribute__((always_inline)) void sally_BRK( ) {
   sally_pc.w++;
   sally_p |= _fB;
     
   sally_Push(sally_pc.b.h);
   sally_Push(sally_pc.b.l);
-  sally_Push(sally_p);
+  sally_Push(sally_GetP());
 
   sally_p |= _fI;
   sally_pc.b.l = memory_ram[SALLY_IRQ.L];
@@ -416,91 +427,64 @@ static inline void sally_BRK( ) {
 // ----------------------------------------------------------------------------
 // BVC
 // ----------------------------------------------------------------------------
-static inline void sally_BVC( ) {
+static inline __attribute__((always_inline)) void sally_BVC( ) {
   sally_Branch(!(sally_p & _fV));
 }
 
 // ----------------------------------------------------------------------------
 // BVS
 // ----------------------------------------------------------------------------
-static inline void sally_BVS( ) {
+static inline __attribute__((always_inline)) void sally_BVS( ) {
   sally_Branch(sally_p & _fV);
 }
 
 // ----------------------------------------------------------------------------
 // CLC
 // ----------------------------------------------------------------------------
-static inline void sally_CLC( ) {
+static inline __attribute__((always_inline)) void sally_CLC( ) {
   sally_p &= ~_fC;
 }
 
 // ----------------------------------------------------------------------------
 // CLD
 // ----------------------------------------------------------------------------
-static inline void sally_CLD( ) {
+static inline __attribute__((always_inline)) void sally_CLD( ) {
   sally_p &= ~_fD;
 }
 
 // ----------------------------------------------------------------------------
 // CLI
 // ----------------------------------------------------------------------------
-static inline void sally_CLI( ) {
+static inline __attribute__((always_inline)) void sally_CLI( ) {
   sally_p &= ~_fI;
 }
 
 // ----------------------------------------------------------------------------
 // CLV
 // ----------------------------------------------------------------------------
-static inline void sally_CLV( ) {
+static inline __attribute__((always_inline)) void sally_CLV( ) {
   sally_p &= ~_fV;
 }
 
 // ----------------------------------------------------------------------------
 // CMP
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline)) void sally_CMP( ) {
-  byte data = memory_Read(sally_address.w);
-    
-  if(sally_a >= data) {
-    sally_p |= _fC;
-  }
-  else {
-    sally_p &= ~_fC;
-  }
-
-  sally_Flags(sally_a - data);
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_CMP( ) {
+  sally_Compare(sally_a, memory_Read(sally_address.w));
 }
 
 // ----------------------------------------------------------------------------
 // CPX
 // ----------------------------------------------------------------------------
-static inline void sally_CPX( ) {
-  byte data = memory_Read(sally_address.w);
-    
-  if(sally_x >= data) {
-    sally_p |= _fC;  
-  }
-  else {
-    sally_p &= ~_fC;
-  }
-
-  sally_Flags(sally_x - data);
+static inline __attribute__((always_inline)) void sally_CPX( ) {
+  sally_Compare(sally_x, memory_Read(sally_address.w));
 }
 
 // ----------------------------------------------------------------------------
 // CPY
 // ----------------------------------------------------------------------------
-static inline void sally_CPY( ) {
-  byte data = memory_Read(sally_address.w);
-
-  if(sally_y >= data) {
-    sally_p |= _fC;
-  }
-  else {
-    sally_p &= ~_fC;
-  }
-
-  sally_Flags(sally_y - data);
+static inline __attribute__((always_inline)) void sally_CPY( ) {
+  sally_Compare(sally_y, memory_Read(sally_address.w));
 }
 
 // ----------------------------------------------------------------------------
@@ -515,21 +499,21 @@ static void sally_DEC( ) {
 // ----------------------------------------------------------------------------
 // DEX
 // ----------------------------------------------------------------------------
-static inline void sally_DEX( ) {
+static inline __attribute__((always_inline)) void sally_DEX( ) {
   sally_Flags(--sally_x);
 }
 
 // ----------------------------------------------------------------------------
 // DEY
 // ----------------------------------------------------------------------------
-static inline void sally_DEY( ) {
+static inline __attribute__((always_inline)) void sally_DEY( ) {
   sally_Flags(--sally_y);
 }
 
 // ----------------------------------------------------------------------------
 // EOR
 // ----------------------------------------------------------------------------
-static inline void sally_EOR( ) {
+static inline __attribute__((always_inline)) void sally_EOR( ) {
   sally_a ^= memory_Read(sally_address.w);
   sally_Flags(sally_a);
 }
@@ -546,28 +530,28 @@ static void sally_INC( ) {
 // ----------------------------------------------------------------------------
 // INX
 // ----------------------------------------------------------------------------
-static inline void sally_INX( ) {
+static inline __attribute__((always_inline)) void sally_INX( ) {
   sally_Flags(++sally_x);
 }
 
 // ----------------------------------------------------------------------------
 // INY
 // ----------------------------------------------------------------------------
-static inline void sally_INY( ) {
+static inline __attribute__((always_inline)) void sally_INY( ) {
   sally_Flags(++sally_y);
 }
 
 // ----------------------------------------------------------------------------
 // JMP
 // ----------------------------------------------------------------------------
-static inline void sally_JMP( ) {
+static inline __attribute__((always_inline)) void sally_JMP( ) {
   sally_pc = sally_address;
 }
 
 // ----------------------------------------------------------------------------
 // JSR
 // ----------------------------------------------------------------------------
-static inline void sally_JSR( ) {
+static inline __attribute__((always_inline)) void sally_JSR( ) {
   sally_pc.w--;
   sally_Push(sally_pc.b.h);
   sally_Push(sally_pc.b.l);
@@ -578,13 +562,13 @@ static inline void sally_JSR( ) {
 // ----------------------------------------------------------------------------
 // LDA
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline)) void sally_LDA( ) {
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_LDA( ) {
   sally_a = memory_Read(sally_address.w);
   sally_Flags(sally_a);
 }
 
 // Same as sally_LDA() above but when you know we are in basic memory_ram[]
-static inline __attribute__((always_inline)) void sally_LDA_fast( ) { 
+static inline __attribute__((always_inline)) __attribute__((always_inline)) void sally_LDA_fast( ) { 
   sally_a = memory_Read_Fast(sally_address.w);
   sally_Flags(sally_a);
 }
@@ -593,13 +577,13 @@ static inline __attribute__((always_inline)) void sally_LDA_fast( ) {
 // ----------------------------------------------------------------------------
 // LDX
 // ----------------------------------------------------------------------------
-static inline void sally_LDX( ) {
+static inline __attribute__((always_inline)) void sally_LDX( ) {
   sally_x = memory_Read(sally_address.w);
   sally_Flags(sally_x);
 }
 
 // Same as sally_LDX() above but when you know we are in basic memory_ram[]
-static inline void sally_LDX_fast( ) {
+static inline __attribute__((always_inline)) void sally_LDX_fast( ) {
   sally_x = memory_Read_Fast(sally_address.w);
   sally_Flags(sally_x);
 }
@@ -607,13 +591,13 @@ static inline void sally_LDX_fast( ) {
 // ----------------------------------------------------------------------------
 // LDY
 // ----------------------------------------------------------------------------
-static inline void sally_LDY( ) {
+static inline __attribute__((always_inline)) void sally_LDY( ) {
   sally_y = memory_Read(sally_address.w);
   sally_Flags(sally_y);
 }
 
 // Same as sally_LDY() above but when you know we are in basic memory_ram[]
-static inline void sally_LDY_fast( ) {
+static inline __attribute__((always_inline)) void sally_LDY_fast( ) {
   sally_y = memory_Read_Fast(sally_address.w);
   sally_Flags(sally_y);
 }
@@ -621,7 +605,7 @@ static inline void sally_LDY_fast( ) {
 // ----------------------------------------------------------------------------
 // LSRA
 // ----------------------------------------------------------------------------
-static inline void sally_LSRA( ) {
+static inline __attribute__((always_inline)) void sally_LSRA( ) {
   sally_p &= ~_fC;
   sally_p |= sally_a & 1;
     
@@ -632,7 +616,7 @@ static inline void sally_LSRA( ) {
 // ----------------------------------------------------------------------------
 // LSR
 // ----------------------------------------------------------------------------
-static inline void sally_LSR( ) {
+static inline __attribute__((always_inline)) void sally_LSR( ) {
   byte data = memory_Read(sally_address.w);
     
   sally_p &= ~_fC;
@@ -646,13 +630,13 @@ static inline void sally_LSR( ) {
 // ----------------------------------------------------------------------------
 // NOP
 // ----------------------------------------------------------------------------
-static inline void sally_NOP( ) {
+static inline __attribute__((always_inline)) void sally_NOP( ) {
 }
 
 // ----------------------------------------------------------------------------
 // ORA
 // ----------------------------------------------------------------------------
-static inline void sally_ORA( ) {
+static inline __attribute__((always_inline)) void sally_ORA( ) {
   sally_a |= memory_Read(sally_address.w);
   sally_Flags(sally_a);
 }
@@ -660,21 +644,21 @@ static inline void sally_ORA( ) {
 // ----------------------------------------------------------------------------
 // PHA
 // ----------------------------------------------------------------------------
-static inline void sally_PHA( ) {
+static inline __attribute__((always_inline)) void sally_PHA( ) {
   sally_Push(sally_a);    
 }
 
 // ----------------------------------------------------------------------------
 // PHP
 // ----------------------------------------------------------------------------
-static inline void sally_PHP( ) {
-  sally_Push(sally_p);
+static inline __attribute__((always_inline)) void sally_PHP( ) {
+  sally_Push(sally_GetP());
 }
 
 // ----------------------------------------------------------------------------
 // PLA
 // ----------------------------------------------------------------------------
-static inline void sally_PLA( ) {
+static inline __attribute__((always_inline)) void sally_PLA( ) {
   sally_a = sally_Pop( );
   sally_Flags(sally_a);
 }
@@ -682,14 +666,14 @@ static inline void sally_PLA( ) {
 // ----------------------------------------------------------------------------
 // PLP
 // ----------------------------------------------------------------------------
-static inline void sally_PLP( ) {
-  sally_p = sally_Pop( );
+static inline __attribute__((always_inline)) void sally_PLP( ) {
+  sally_SetP(sally_Pop( ));
 }
 
 // ----------------------------------------------------------------------------
 // ROLA
 // ----------------------------------------------------------------------------
-static inline void sally_ROLA( ) {
+static inline __attribute__((always_inline)) void sally_ROLA( ) {
   byte temp = sally_p;
 
   if(sally_a & 128) {
@@ -707,7 +691,7 @@ static inline void sally_ROLA( ) {
 // ----------------------------------------------------------------------------
 // ROL
 // ----------------------------------------------------------------------------
-static inline void sally_ROL( ) {
+static inline __attribute__((always_inline)) void sally_ROL( ) {
   byte data = memory_Read(sally_address.w);
   byte temp = sally_p;
     
@@ -727,7 +711,7 @@ static inline void sally_ROL( ) {
 // ----------------------------------------------------------------------------
 // RORA
 // ----------------------------------------------------------------------------
-static inline void sally_RORA( ) {
+static inline __attribute__((always_inline)) void sally_RORA( ) {
   byte temp = sally_p;
 
   sally_p &= ~_fC;
@@ -744,7 +728,7 @@ static inline void sally_RORA( ) {
 // ----------------------------------------------------------------------------
 // ROR
 // ----------------------------------------------------------------------------
-static inline void sally_ROR( ) {
+static inline __attribute__((always_inline)) void sally_ROR( ) {
   byte data = memory_Read(sally_address.w);
   byte temp = sally_p;
     
@@ -763,8 +747,8 @@ static inline void sally_ROR( ) {
 // ----------------------------------------------------------------------------
 // RTI
 // ----------------------------------------------------------------------------
-static inline void sally_RTI( ) {
-  sally_p = sally_Pop( );
+static inline __attribute__((always_inline)) void sally_RTI( ) {
+  sally_SetP(sally_Pop( ));
   sally_pc.b.l = sally_Pop( );
   sally_pc.b.h = sally_Pop( );
 }
@@ -772,7 +756,7 @@ static inline void sally_RTI( ) {
 // ----------------------------------------------------------------------------
 // RTS
 // ----------------------------------------------------------------------------
-static inline void sally_RTS( ) {
+static inline __attribute__((always_inline)) void sally_RTS( ) {
   sally_pc.b.l = sally_Pop( );
   sally_pc.b.h = sally_Pop( );
   sally_pc.w++;
@@ -781,7 +765,7 @@ static inline void sally_RTS( ) {
 // ----------------------------------------------------------------------------
 // SBC
 // ----------------------------------------------------------------------------
-static void sally_SBC( ) {
+ITCM_CODE static void sally_SBC( ) {
   byte data = memory_Read(sally_address.w);
 
   if(sally_p & _fD) {
@@ -843,49 +827,49 @@ static void sally_SBC( ) {
 // ----------------------------------------------------------------------------
 // SEC
 // ----------------------------------------------------------------------------
-static inline void sally_SEC( ) {
+static inline __attribute__((always_inline)) void sally_SEC( ) {
   sally_p |= _fC;  
 }
 
 // ----------------------------------------------------------------------------
 // SED
 // ----------------------------------------------------------------------------
-static inline void sally_SED( ) {
+static inline __attribute__((always_inline)) void sally_SED( ) {
   sally_p |= _fD;
 }
 
 // ----------------------------------------------------------------------------
 // SEI
 // ----------------------------------------------------------------------------
-static inline void sally_SEI( ) {
+static inline __attribute__((always_inline)) void sally_SEI( ) {
   sally_p |= _fI;
 }
 
 // ----------------------------------------------------------------------------
 // STA
 // ----------------------------------------------------------------------------
-static inline void sally_STA( ) {
+static inline __attribute__((always_inline)) void sally_STA( ) {
   memory_Write(sally_address.w, sally_a);
 }
 
 // ----------------------------------------------------------------------------
 // STX
 // ----------------------------------------------------------------------------
-static inline void sally_STX( ) {
+static inline __attribute__((always_inline)) void sally_STX( ) {
   memory_Write(sally_address.w, sally_x);
 }
 
 // ----------------------------------------------------------------------------
 // STY
 // ----------------------------------------------------------------------------
-static inline void sally_STY( ) {
+static inline __attribute__((always_inline)) void sally_STY( ) {
   memory_Write(sally_address.w, sally_y);
 }
 
 // ----------------------------------------------------------------------------
 // TAX
 // ----------------------------------------------------------------------------
-static inline void sally_TAX( ) {
+static inline __attribute__((always_inline)) void sally_TAX( ) {
   sally_x = sally_a;
   sally_Flags(sally_x);
 }
@@ -893,7 +877,7 @@ static inline void sally_TAX( ) {
 // ----------------------------------------------------------------------------
 // TAY
 // ----------------------------------------------------------------------------
-static inline void sally_TAY( ) {
+static inline __attribute__((always_inline)) void sally_TAY( ) {
   sally_y = sally_a;
   sally_Flags(sally_y);
 }
@@ -901,7 +885,7 @@ static inline void sally_TAY( ) {
 // ----------------------------------------------------------------------------
 // TSX
 // ----------------------------------------------------------------------------
-static inline void sally_TSX( ) {
+static inline __attribute__((always_inline)) void sally_TSX( ) {
   sally_x = sally_s;
   sally_Flags(sally_x);
 }
@@ -909,7 +893,7 @@ static inline void sally_TSX( ) {
 // ----------------------------------------------------------------------------
 // TXA
 // ----------------------------------------------------------------------------
-static inline void sally_TXA( ) {
+static inline __attribute__((always_inline)) void sally_TXA( ) {
   sally_a = sally_x;
   sally_Flags(sally_a);
 }
@@ -917,26 +901,26 @@ static inline void sally_TXA( ) {
 // ----------------------------------------------------------------------------
 // TXS
 // ----------------------------------------------------------------------------
-static inline void sally_TXS( ) {
+static inline __attribute__((always_inline)) void sally_TXS( ) {
   sally_s = sally_x;
 }
 
 // ----------------------------------------------------------------------------
 // TYA
 // ----------------------------------------------------------------------------
-static inline void sally_TYA( ) {
+static inline __attribute__((always_inline)) void sally_TYA( ) {
   sally_a = sally_y;
   sally_Flags(sally_a);
 }
 
 
-static inline void sally_SAX( ) {
+static inline __attribute__((always_inline)) void sally_SAX( ) {
     sally_STA();    
     sally_STX();
 }
 
 
-static inline void sally_DCP( ) {
+static inline __attribute__((always_inline)) void sally_DCP( ) {
     sally_DEC();    
     sally_CMP();
 }
@@ -949,6 +933,7 @@ void sally_Reset( ) {
   sally_x = 0;
   sally_y = 0;
   sally_p = _fT;
+  sally_nz = 1;   // N clear, Z clear
   sally_s = 0;
   sally_pc.w = 0;
   last_illegal_opcode = 0;
@@ -958,7 +943,8 @@ void sally_Reset( ) {
 // ExecuteRES
 // ----------------------------------------------------------------------------
 uint sally_ExecuteRES( ) {
-  sally_p = _fI | _fT | _fZ;
+  sally_p = _fI | _fT;
+  sally_nz = 0;   // Z set, N clear
   sally_pc.b.l = memory_ram[SALLY_RES.L];
   sally_pc.b.h = memory_ram[SALLY_RES.H];
   return 6;
@@ -971,7 +957,7 @@ uint sally_ExecuteNMI( ) {
   sally_Push(sally_pc.b.h);
   sally_Push(sally_pc.b.l);
   sally_p &= ~_fB;
-  sally_Push(sally_p);
+  sally_Push(sally_GetP());
   sally_p |= _fI;
   sally_pc.b.l = memory_ram[SALLY_NMI.L];
   sally_pc.b.h = memory_ram[SALLY_NMI.H];
@@ -1626,8 +1612,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_IndirectX( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       goto next_inst;
 
     l_0xc4: 
@@ -1639,8 +1624,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_ZeroPage( );  
       //sally_CMP( ); 
       data_cmp = memory_Read_Fast(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       goto next_inst;
 
     l_0xc6: 
@@ -1656,8 +1640,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_Immediate( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read_Fast(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       goto next_inst;
 
     l_0xca: 
@@ -1673,8 +1656,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_Absolute( );  
       //sally_CMP( ); 
       data_cmp = memory_Read(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       goto next_inst;
 
     l_0xce: 
@@ -1691,8 +1673,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_IndirectY( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       sally_Delay(sally_y); 
       goto next_inst;
 
@@ -1700,16 +1681,14 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_ZeroPageX( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read_Fast(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       goto next_inst;
 
     l_0xd9: 
       sally_AbsoluteY( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       sally_Delay(sally_y); 
       goto next_inst;
 
@@ -1717,8 +1696,7 @@ ITCM_CODE void sally_Execute(unsigned int cycles )
       sally_AbsoluteX( ); 
       //sally_CMP( ); 
       data_cmp = memory_Read(sally_address.w);
-      sally_FlagsFastCmp(sally_a - data_cmp);    
-      if(sally_a > data_cmp) sally_p |= _fC;
+      sally_Compare(sally_a, data_cmp);
       sally_Delay(sally_x); 
       goto next_inst;
 

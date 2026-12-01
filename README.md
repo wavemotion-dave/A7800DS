@@ -207,6 +207,9 @@ Updates by wavemotion-dave:  https://github.com/wavemotion-dave/A7800DS
 --------------------------------------------------------------------------------
 History :
 --------------------------------------------------------------------------------
+V5.3 : 01-Dec-2026 by wavemotion-dave
+  * Full pass optimization of Maria and Sally cores with some hand-tuned ARM9 assembly to buy 4 frames of performance! Thanks Claude :)
+  * Improved logic for artifacting to gain almost 10 fps on Tower Toppler. For the DSi, this means only very light frameskip now.
 
 V5.2c : 03-Mar-2026 by wavemotion-dave
   * v5.2a with hotfix for BANKSET handling to render Stoneage properly.

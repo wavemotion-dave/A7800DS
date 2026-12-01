@@ -176,7 +176,7 @@ void pokey_Reset( )
 }                           
 
 
-byte pokey_GetRegister(word address) 
+ITCM_CODE byte pokey_GetRegister(word address) 
 {
   byte data = 0;
 

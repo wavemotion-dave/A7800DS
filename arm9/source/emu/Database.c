@@ -376,7 +376,7 @@ bool database_Load(byte * digest)
     if(strcmp((char *) digest, (char *) "8d64763db3100aadc552db5e6868506a") == 0) // Tower Toppler
     {
         use_composite_filtering = 76;
-        myCartInfo.frameSkip = FRAMESKIP_AGGRESSIVE; // It's the only way we stand a chance.
+        myCartInfo.frameSkip = isDSiMode() ? FRAMESKIP_MEDIUM : FRAMESKIP_AGGRESSIVE; // It's the only way we stand a chance.
         myCartInfo.cardctrl1 = SOTA;
         myCartInfo.xOffset = 32;
         myCartInfo.yOffset = 8;

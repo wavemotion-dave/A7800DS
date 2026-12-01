@@ -44,7 +44,7 @@ union ColorUnion
     } wo;
 };
 
-static byte maria_lineRAM[256]  __attribute__((section(".dtcm")));
+static byte maria_lineRAM[260]  ALIGN(32) __attribute__((section(".dtcm")));
 
 word* maria_surface             __attribute__((section(".dtcm"))) = 0;
 uint  maria_scanline            __attribute__((section(".dtcm"))) = 1;
@@ -64,7 +64,8 @@ static u32 maria_wmode          __attribute__((section(".dtcm")));
 
 word *framePtr                  __attribute__((section(".dtcm"))) = (word *)0;
 
-u32  color_lookup_160AB[256][256];
+u32  color_lookup_160AB[256]    __attribute__((section(".dtcm")));
+u32  color_lookup_160AB_sh[256] __attribute__((section(".dtcm")));
 byte color_lookup_320AC[256]    __attribute__((section(".dtcm")));
 u32  maria_charbase             __attribute__((section(".dtcm")));
 u16  banksets_mask              __attribute__((section(".dtcm"))) = 0x0000;
@@ -114,10 +115,8 @@ void maria_Reset( )
     // ----------------------------------------------------------------------------------
     for (uint color=0; color<256; color++)
     {
-        for (uint color1=0; color1<256; color1++)
-        {
-            color_lookup_160AB[color][color1] = color | (color<<8) | (color1<<16) | (color1<<24);
-        }
+        color_lookup_160AB[color] = color | (color<<8);
+        color_lookup_160AB_sh[color] = (color | (color<<8)) << 16;
         color_lookup_320AC[color] = (color & 28) | ((color & 1) << 1);
     }
 }
@@ -135,37 +134,32 @@ void maria_Clear( )
 // ----------------------------------------------------------------------------
 // StoreCells - 4 bytes at a time
 // ----------------------------------------------------------------------------
-static inline __attribute__((always_inline))  void maria_StoreCells4(byte data) 
+static inline __attribute__((always_inline)) void maria_StoreCells4(byte data)
 {
-    if ((maria_horizontal) < MARIA_LINERAM_SIZE) 
-    {
-        byte *ptr = &(maria_lineRAM[maria_horizontal]);
-        if (data & 0xC0) ptr[0] = maria_palette | ((data       ) >> 6);
-        if (data & 0x30) ptr[1] = maria_palette | ((data & 0x30) >> 4);
-        if (data & 0x0C) ptr[2] = maria_palette | ((data & 0x0C) >> 2);
-        if (data & 0x03) ptr[3] = maria_palette |  (data & 0x03); 
-    }
+    byte *ptr = &maria_lineRAM[maria_horizontal];
+    
+    if (data & 0xC0) ptr[0] = maria_palette | (data >> 6);
+    if (data & 0x30) ptr[1] = maria_palette | ((data >> 4) & 3);
+    if (data & 0x0C) ptr[2] = maria_palette | ((data >> 2) & 3);
+    if (data & 0x03) ptr[3] = maria_palette | (data & 3);
 }
 
 static inline __attribute__((always_inline))  void mariaROO_StoreCells4(byte data) 
 {
-    if ((maria_horizontal) < MARIA_LINERAM_SIZE) 
+    byte *ptr = &(maria_lineRAM[maria_horizontal]);
+    if (memory_ram[CTRL] & 4)
     {
-        byte *ptr = &(maria_lineRAM[maria_horizontal]);
-        if (memory_ram[CTRL] & 4)
-        {
-            ptr[0] = maria_palette | ((data       ) >> 6);
-            ptr[1] = maria_palette | ((data & 0x30) >> 4);
-            ptr[2] = maria_palette | ((data & 0x0C) >> 2);
-            ptr[3] = maria_palette |  (data & 0x03);       
-        }
-        else
-        {
-            if (data & 0xC0) ptr[0] = maria_palette | ((data       ) >> 6);
-            if (data & 0x30) ptr[1] = maria_palette | ((data & 0x30) >> 4);
-            if (data & 0x0C) ptr[2] = maria_palette | ((data & 0x0C) >> 2);
-            if (data & 0x03) ptr[3] = maria_palette |  (data & 0x03); 
-        }
+        ptr[0] = maria_palette | ((data       ) >> 6);
+        ptr[1] = maria_palette | ((data & 0x30) >> 4);
+        ptr[2] = maria_palette | ((data & 0x0C) >> 2);
+        ptr[3] = maria_palette |  (data & 0x03);       
+    }
+    else
+    {
+        if (data & 0xC0) ptr[0] = maria_palette | (data >> 6);
+        if (data & 0x30) ptr[1] = maria_palette | ((data >> 4) & 3);
+        if (data & 0x0C) ptr[2] = maria_palette | ((data >> 2) & 3);
+        if (data & 0x03) ptr[3] = maria_palette | (data & 3);
     }
 }
 
@@ -175,52 +169,46 @@ static inline __attribute__((always_inline))  void mariaROO_StoreCells4(byte dat
 // ----------------------------------------------------------------------------
 static inline __attribute__((always_inline)) void maria_StoreCellWriteMode(byte data) 
 {
-    if (maria_horizontal < MARIA_LINERAM_SIZE) 
+    byte *ptr = (byte *)&maria_lineRAM[maria_horizontal];
+    if (data & write_mask_high)  // high
     {
-        byte *ptr = (byte *)&maria_lineRAM[maria_horizontal];
-        if (data & write_mask_high)  // high
-        {
-            *ptr = (maria_palette & 0x10) | (data >> 4);
-        }
+        *ptr = (maria_palette & 0x10) | (data >> 4);
+    }
 
-        if (data & write_mask_low)  // low
-        {
-            ptr++;
-            *ptr = (maria_palette & 0x10) | (data & 0x0F);
-        }
+    if (data & write_mask_low)  // low
+    {
+        ptr++;
+        *ptr = (maria_palette & 0x10) | (data & 0x0F);
     }
 }
 
 static inline __attribute__((always_inline)) void mariaROO_StoreCellWriteMode(byte data) 
 {
-    if (maria_horizontal < MARIA_LINERAM_SIZE) 
+    byte *ptr = (byte *)&maria_lineRAM[maria_horizontal];
+    if (data & write_mask_high)  // high
     {
-        byte *ptr = (byte *)&maria_lineRAM[maria_horizontal];
-        if (data & write_mask_high)  // high
+        *ptr = (maria_palette & 0x10) | (data >> 4);
+    }
+    else
+    {
+        if ((memory_ram[CTRL] & 4))
         {
-            *ptr = (maria_palette & 0x10) | (data >> 4);
-        }
-        else
-        {
-            if ((memory_ram[CTRL] & 4))
-            {
-                *ptr = maria_palette;
-            }  
-        }
+            *ptr = maria_palette;
+        }  
+    }
 
-        if (data & write_mask_low)  // low
+    if (data & write_mask_low)  // low
+    {
+        ptr++;
+        *ptr = (maria_palette & 0x10) | (data & 0x0F);
+    }
+    else
+    {
+        if ((memory_ram[CTRL] & 4))
         {
             ptr++;
-            *ptr = (maria_palette & 0x10) | (data & 0x0F);
-        }
-        else
-        {
-            if ((memory_ram[CTRL] & 4))
-            {
-                ptr++;
-                *ptr = maria_palette;
-            }  
-        }
+            *ptr = maria_palette;
+        }  
     }
 }
 
@@ -316,7 +304,7 @@ static u8 artifacting_lookup_dull[]    __attribute__((section(".dtcm"))) = { 0x0
 // ----------------------------------------------------------------------------
 static ITCM_CODE void maria_WriteLineRAM(word * buffer)
 {
-    u8 buffer_local[MARIA_LINERAM_SIZE * 2];
+    u8 buffer_local[MARIA_LINERAM_SIZE * 2] __attribute__((aligned(4)));
     union ColorUnion colors;
     uint32 *pix = (uint32 * ) buffer;
     uint32 * ptr = (uint32 * ) & maria_lineRAM[0];
@@ -326,6 +314,8 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
     {
         pix = (uint32 * ) buffer_local;
     }
+    
+    const u32 bg32_local = bg32;
 
     if (rmode == 0) // 160A/B
     {
@@ -335,27 +325,27 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
 
             if (colors.color32 == 0)
             {
-                *pix++ = bg32;
-                *pix++ = bg32;
+                *pix++ = bg32_local;
+                *pix++ = bg32_local;
             }
             else
             {
                 if (colors.wo.color0 == 0)
                 {
-                    *pix++ = bg32;
+                    *pix++ = bg32_local;
                 }
                 else
                 {
-                    *pix++ = color_lookup_160AB[maria_GetColor(colors.by.color0)][maria_GetColor(colors.by.color1)];
+                    *pix++ = color_lookup_160AB[maria_GetColor(colors.by.color0)] | (color_lookup_160AB_sh[maria_GetColor(colors.by.color1)]);
                 }
 
                 if (colors.wo.color1 == 0)
                 {
-                    *pix++ = bg32;
+                    *pix++ = bg32_local;
                 }
                 else
                 {
-                    *pix++ = color_lookup_160AB[maria_GetColor(colors.by.color2)][maria_GetColor(colors.by.color3)];
+                    *pix++ = color_lookup_160AB[maria_GetColor(colors.by.color2)] | (color_lookup_160AB_sh[maria_GetColor(colors.by.color3)]);
                 }
             }
         }
@@ -368,14 +358,14 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
             
             if (colors.color32 == 0)
             {
-                *pix++ = bg32;
-                *pix++ = bg32;
+                *pix++ = bg32_local;
+                *pix++ = bg32_local;
             }
             else
             {
                 if (colors.wo.color0 == 0)
                 {
-                    *pix++ = bg32;
+                    *pix++ = bg32_local;
                 }
                 else
                 {
@@ -387,7 +377,7 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
 
                 if (colors.wo.color1 == 0)
                 {
-                    *pix++ = bg32;
+                    *pix++ = bg32_local;
                 }
                 else
                 {
@@ -407,8 +397,8 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
 
             if (colors.color32 == 0)
             {
-                *pix++ = bg32;
-                *pix++ = bg32;
+                *pix++ = bg32_local;
+                *pix++ = bg32_local;
             }
             else
             {
@@ -428,24 +418,18 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
             u8 lum1 = 0x00;
             u8 lum2 = buffer_local[0] & 0x0f;
             u8 lum3 = buffer_local[1] & 0x0f;
-            for(u16 pixel = 2; pixel < (MARIA_LINERAM_SIZE * 2) - 1; pixel++)
+            
+            for(int pixel = 2; pixel < (MARIA_LINERAM_SIZE * 2) - 1; pixel++)
             {
                 lum1 = lum2;
                 lum2 = lum3;
                 lum3 = buffer_local[pixel] & 0x0f;
 
-                if ((lum1 | lum3) == 0) // First order artifacting... DULL-BRIGHT-DULL
+                if (lum2 & 0xFC) // Some reasonably bright intensity... 4 and up
                 {
-                    if (lum2 & 0xFC) // Some reasonably bright intensity... 4 and up
+                    if ((lum1 | lum3) == 0) // First order artifacting... DULL-BRIGHT-DULL
                     {
-                        if (pixel & 1) // Ledges (slightly brighter)
-                        {
-                            // Although it appears we're looking at an 'odd' pixel, we are really hinging on lum2 which would be an 'even' pixel here - hence the brighter processing
-                            buffer_local[pixel - 1] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_bright[lum2]);
-                            buffer_local[pixel - 2] = buffer_local[pixel - 1];
-                            buffer_local[pixel - 0] = buffer_local[pixel - 1];
-                        }
-                        else // Wall Bricks
+                        // Wall Bricks
                         {
                             // Shift color hue - produces reasonable separation in odd/even pixel artifacting colors
                             buffer_local[pixel - 1] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_dull[lum2]) + 0x20;
@@ -453,21 +437,68 @@ static ITCM_CODE void maria_WriteLineRAM(word * buffer)
                             buffer_local[pixel - 0] = buffer_local[pixel - 1];
                         }
                     }
-                }
-                else if (lum1 == 0)
-                {
-                    if ((lum2 & 0xF8) && (lum3 & 0xF8)) // Second order artifacting... DULL-DULL-BRIGHT-BRIGHT-DULL - look for bright intensity here (8 and up)
+                    else if (lum1 == 0)
                     {
-                        if (((buffer_local[pixel + 1] & 0x0F) == 0) && ((buffer_local[pixel - 3] & 0x0F) == 0))
+                        if ((lum2 & 0xF8) && (lum3 & 0xF8)) // Second order artifacting... DULL-DULL-BRIGHT-BRIGHT-DULL - look for bright intensity here (8 and up)
                         {
-                            buffer_local[pixel - 2] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_bright[lum2]);
+                            if (((buffer_local[pixel + 1] & 0x0F) == 0) && ((buffer_local[pixel - 3] & 0x0F) == 0))
+                            {
+                                buffer_local[pixel - 2] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_bright[lum2]);
+                            }
+                        }
+                    }
+                }
+                
+                // Now the Odd pixel
+                pixel++;
+                lum1 = lum2;
+                lum2 = lum3;
+                lum3 = buffer_local[pixel] & 0x0f;
+
+                if (lum2 & 0xFC) // Some reasonably bright intensity... 4 and up
+                {
+                    if ((lum1 | lum3) == 0) // First order artifacting... DULL-BRIGHT-DULL
+                    {
+                        // Ledges (slightly brighter)
+                        {
+                            // Although it appears we're looking at an 'odd' pixel, we are really hinging on lum2 which would be an 'even' pixel here - hence the brighter processing
+                            buffer_local[pixel - 1] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_bright[lum2]);
+                            buffer_local[pixel - 2] = buffer_local[pixel - 1];
+                            buffer_local[pixel - 0] = buffer_local[pixel - 1];
+                        }
+                    }
+                    else if (lum1 == 0)
+                    {
+                        if ((lum2 & 0xF8) && (lum3 & 0xF8)) // Second order artifacting... DULL-DULL-BRIGHT-BRIGHT-DULL - look for bright intensity here (8 and up)
+                        {
+                            if (((buffer_local[pixel + 1] & 0x0F) == 0) && ((buffer_local[pixel - 3] & 0x0F) == 0))
+                            {
+                                buffer_local[pixel - 2] = ((buffer_local[pixel - 1] & 0xF0) | artifacting_lookup_bright[lum2]);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    if (use_composite_filtering) memcpy(buffer, buffer_local, MARIA_LINERAM_SIZE * 2);
+    
+    if (use_composite_filtering)
+    {
+        u32 *src = (u32 *)buffer_local;
+        u32 *dst = (u32 *)buffer;
+
+        asm volatile(
+            "mov     r2, #21         \n"
+            "1:                      \n"
+            "ldmia   %0!, {r3-r6}    \n"
+            "stmia   %1!, {r3-r6}    \n"
+            "subs    r2, r2, #1      \n"
+            "bne     1b              \n"
+            : "+r"(src), "+r"(dst)
+            :
+            : "r2", "r3", "r4", "r5", "r6", "cc", "memory"
+        );
+    }    
 }
 
 
@@ -518,17 +549,30 @@ ITCM_CODE static void maria_StoreLineRAM()
 
     if (bRenderFrame) // If we are rendering frames...
     {
-        u32 * ptr = (u32 * ) maria_lineRAM;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;* ptr = 0;
+        u32 *ptr = (u32 *)maria_lineRAM;
+
+        // Clear 168 bytes of Maria Line RAM as fast as we can...
+        asm volatile(
+            "mov r0, #0\n"
+            "mov r1, #0\n"
+            "mov r2, #0\n"
+            "mov r3, #0\n"
+
+            "stmia %0!, {r0-r3}\n"  //  4 words
+            "stmia %0!, {r0-r3}\n"  //  8
+            "stmia %0!, {r0-r3}\n"  // 12
+            "stmia %0!, {r0-r3}\n"  // 16
+            "stmia %0!, {r0-r3}\n"  // 20
+            "stmia %0!, {r0-r3}\n"  // 24
+            "stmia %0!, {r0-r3}\n"  // 28
+            "stmia %0!, {r0-r3}\n"  // 32
+            "stmia %0!, {r0-r3}\n"  // 36
+            "stmia %0!, {r0-r3}\n"  // 40
+            "stmia %0!, {r0-r1}\n"  // 42
+            : "+&r" (ptr)
+            :
+            : "r0", "r1", "r2", "r3", "memory"
+        );
 
         write_mask_low = ((memory_ram[CTRL] & 3)) ? 0x0F : 0x03;
         write_mask_high = ((memory_ram[CTRL] & 3)) ? 0xF0 : 0x30;
@@ -558,7 +602,7 @@ ITCM_CODE static void maria_StoreLineRAM()
             width = (width == 0) ? 32 : ((~width) & 31) + 1;
             maria_horizontal = memory_ram[maria_dp.w++];
             if (mode & 32) direct = 0;
-            maria_wmode = mode & 128;
+            maria_wmode = mode >> 7;    // High bit is WMODE
         }
 
         // Note: the DMA timing here is not perfect - but it's closer than it has been in the past. Good enough for handheld use.
@@ -567,12 +611,24 @@ ITCM_CODE static void maria_StoreLineRAM()
         if (direct) // Are we DIRECT mode?
         {
             maria_pp.b.h += maria_offset;
-            for(index = 0; index < width; index++)
+            if (bRenderFrame)
             {
-                if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
-                else if (bRenderFrame) maria_StoreGraphic(); // Render the graphic if not HoleyDMA
-                maria_horizontal += (maria_wmode ? 2 : 4); // Adjust the horizontal
-                maria_pp.w++; // And move to the next entry
+                for(index = 0; index < width; index++)
+                {
+                    if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
+                    else maria_StoreGraphic(); // Render the graphic if not HoleyDMA
+                    maria_horizontal += (4 >> maria_wmode); // Adjust the horizontal
+                    maria_pp.w++; // And move to the next entry
+                }
+            }
+            else
+            {
+                for(index = 0; index < width; index++)
+                {
+                    if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
+                    maria_horizontal += (4 >> maria_wmode); // Adjust the horizontal
+                    maria_pp.w++; // And move to the next entry
+                }
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
             maria_cycles += (3 * (width - dma_holes)); // Maria cycles (Direct graphic read) - compensate for each holey DMA access
@@ -589,7 +645,7 @@ ITCM_CODE static void maria_StoreLineRAM()
                 if (maria_IsHoleyDMA()) // Adjust for HoleyDMA
                 {
                     dma_holes++;
-                    if (cwidth) maria_horizontal += (maria_wmode ? 2 : 4);
+                    if (cwidth) maria_horizontal += (4 >> maria_wmode);
                 }
                 else if (bRenderFrame)
                 {
@@ -597,12 +653,12 @@ ITCM_CODE static void maria_StoreLineRAM()
                     if (cwidth)
                     {
                         maria_pp.w++;
-                        maria_horizontal += (maria_wmode ? 2 : 4);
+                        maria_horizontal += (4 >> maria_wmode);
                         maria_StoreGraphic(); // Maria cycles (Indirect, 2 bytes)
                     }
                 }
 
-                maria_horizontal += (maria_wmode ? 2 : 4);
+                maria_horizontal += (4 >> maria_wmode);
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
             maria_cycles += ((cwidth ? 9 : 6) * width); // Maria cycles for Indirect 1 byte (6 cycles) or 2 bytes (9 cycles)
@@ -629,17 +685,30 @@ ITCM_CODE static void mariaROO_StoreLineRAM()
 
     if (bRenderFrame) // If we are rendering frames...
     {
-        u32 * ptr = (u32 * ) maria_lineRAM;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;* ptr = 0;
+        u32 *ptr = (u32 *)maria_lineRAM;
+
+        // Clear 168 bytes of Maria Line RAM as fast as we can...
+        asm volatile(
+            "mov r0, #0\n"
+            "mov r1, #0\n"
+            "mov r2, #0\n"
+            "mov r3, #0\n"
+
+            "stmia %0!, {r0-r3}\n"  //  4 words
+            "stmia %0!, {r0-r3}\n"  //  8
+            "stmia %0!, {r0-r3}\n"  // 12
+            "stmia %0!, {r0-r3}\n"  // 16
+            "stmia %0!, {r0-r3}\n"  // 20
+            "stmia %0!, {r0-r3}\n"  // 24
+            "stmia %0!, {r0-r3}\n"  // 28
+            "stmia %0!, {r0-r3}\n"  // 32
+            "stmia %0!, {r0-r3}\n"  // 36
+            "stmia %0!, {r0-r3}\n"  // 40
+            "stmia %0!, {r0-r1}\n"  // 42
+            : "+&r" (ptr)
+            :
+            : "r0", "r1", "r2", "r3", "memory"
+        );
 
         write_mask_low = ((memory_ram[CTRL] & 3)) ? 0x0F : 0x03;
         write_mask_high = ((memory_ram[CTRL] & 3)) ? 0xF0 : 0x30;
@@ -669,7 +738,7 @@ ITCM_CODE static void mariaROO_StoreLineRAM()
             width = (width == 0) ? 32 : ((~width) & 31) + 1;
             maria_horizontal = memory_ram[maria_dp.w++];
             if (mode & 32) direct = 0;
-            maria_wmode = mode & 128;
+            maria_wmode = mode >> 7;    // High bit is WMODE
         }
 
         // Note: the DMA timing here is not perfect - but it's closer than it has been in the past. Good enough for handheld use.
@@ -678,12 +747,24 @@ ITCM_CODE static void mariaROO_StoreLineRAM()
         if (direct) // Are we DIRECT mode?
         {
             maria_pp.b.h += maria_offset;
-            for(index = 0; index < width; index++)
+            if (bRenderFrame)
             {
-                if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
-                else if (bRenderFrame) mariaROO_StoreGraphic(); // Render the graphic if not HoleyDMA
-                maria_horizontal += (maria_wmode ? 2 : 4); // Adjust the horizontal
-                maria_pp.w++; // And move to the next entry
+                for(index = 0; index < width; index++)
+                {
+                    if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
+                    else mariaROO_StoreGraphic(); // Render the graphic if not HoleyDMA
+                    maria_horizontal += (4 >> maria_wmode); // Adjust the horizontal
+                    maria_pp.w++; // And move to the next entry
+                }
+            }
+            else
+            {
+                for(index = 0; index < width; index++)
+                {
+                    if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
+                    maria_horizontal += (4 >> maria_wmode); // Adjust the horizontal
+                    maria_pp.w++; // And move to the next entry
+                }
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
             maria_cycles += (3 * (width - dma_holes)); // Maria cycles (Direct graphic read) - compensate for each holey DMA access
@@ -700,7 +781,7 @@ ITCM_CODE static void mariaROO_StoreLineRAM()
                 if (maria_IsHoleyDMA()) // Adjust for HoleyDMA
                 {
                     dma_holes++;
-                    if (cwidth) maria_horizontal += (maria_wmode ? 2 : 4);
+                    if (cwidth) maria_horizontal += (4 >> maria_wmode);
                 }
                 else if (bRenderFrame)
                 {
@@ -708,12 +789,12 @@ ITCM_CODE static void mariaROO_StoreLineRAM()
                     if (cwidth)
                     {
                         maria_pp.w++;
-                        maria_horizontal += (maria_wmode ? 2 : 4);
+                        maria_horizontal += (4 >> maria_wmode);
                         mariaROO_StoreGraphic(); // Maria cycles (Indirect, 2 bytes)
                     }
                 }
 
-                maria_horizontal += (maria_wmode ? 2 : 4);
+                maria_horizontal += (4 >> maria_wmode);
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
             maria_cycles += ((cwidth ? 9 : 6) * width); // Maria cycles for Indirect 1 byte (6 cycles) or 2 bytes (9 cycles)
@@ -885,17 +966,30 @@ static void mariaBANK_StoreLineRAM()
 
     if (bRenderFrame) // If we are rendering frames...
     {
-        u32 * ptr = (u32 * ) maria_lineRAM;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;
-        *ptr++ = 0;*ptr++ = 0;*ptr++ = 0;*ptr++ = 0;* ptr = 0;
+        u32 *ptr = (u32 *)maria_lineRAM;
+
+        // Clear 168 bytes of Maria Line RAM as fast as we can...
+        asm volatile(
+            "mov r0, #0\n"
+            "mov r1, #0\n"
+            "mov r2, #0\n"
+            "mov r3, #0\n"
+
+            "stmia %0!, {r0-r3}\n"  //  4 words
+            "stmia %0!, {r0-r3}\n"  //  8
+            "stmia %0!, {r0-r3}\n"  // 12
+            "stmia %0!, {r0-r3}\n"  // 16
+            "stmia %0!, {r0-r3}\n"  // 20
+            "stmia %0!, {r0-r3}\n"  // 24
+            "stmia %0!, {r0-r3}\n"  // 28
+            "stmia %0!, {r0-r3}\n"  // 32
+            "stmia %0!, {r0-r3}\n"  // 36
+            "stmia %0!, {r0-r3}\n"  // 40
+            "stmia %0!, {r0-r1}\n"  // 42
+            : "+&r" (ptr)
+            :
+            : "r0", "r1", "r2", "r3", "memory"
+        );
 
         write_mask_low = ((memory_ram[CTRL] & 3)) ? 0x0F : 0x03;
         write_mask_high = ((memory_ram[CTRL] & 3)) ? 0xF0 : 0x30;
@@ -938,7 +1032,7 @@ static void mariaBANK_StoreLineRAM()
             {
                 if (maria_IsHoleyDMA()) dma_holes++; // Adjust for HoleyDMA
                 else if (bRenderFrame) mariaBANK_StoreGraphic(); // Render the graphic if not HoleyDMA
-                maria_horizontal += (maria_wmode ? 2 : 4); // Adjust the horizontal
+                maria_horizontal += (4 >> maria_wmode); // Adjust the horizontal
                 maria_pp.w++; // And move to the next entry
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
@@ -956,7 +1050,7 @@ static void mariaBANK_StoreLineRAM()
                 if (maria_IsHoleyDMA()) // Adjust for HoleyDMA
                 {
                     dma_holes++;
-                    if (cwidth) maria_horizontal += (maria_wmode ? 2 : 4);
+                    if (cwidth) maria_horizontal += (4 >> maria_wmode);
                 }
                 else if (bRenderFrame)
                 {
@@ -964,12 +1058,12 @@ static void mariaBANK_StoreLineRAM()
                     if (cwidth)
                     {
                         maria_pp.w++;
-                        maria_horizontal += (maria_wmode ? 2 : 4);
+                        maria_horizontal += (4 >> maria_wmode);
                         mariaBANK_StoreGraphic(); // Maria cycles (Indirect, 2 bytes)
                     }
                 }
 
-                maria_horizontal += (maria_wmode ? 2 : 4);
+                maria_horizontal += (4 >> maria_wmode);
             }
             maria_pp.w &= 0xFFFF; // Pole Position II and Failsafe both require that we wrap this...      
             maria_cycles += ((cwidth ? 9 : 6) * width); // Maria cycles for Indirect 1 byte (6 cycles) or 2 bytes (9 cycles)

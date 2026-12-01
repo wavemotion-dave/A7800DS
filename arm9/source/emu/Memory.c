@@ -28,12 +28,35 @@
 #include "Maria.h"
 #include "Database.h"
 
+
+// The fast path in memory_Write() assumes no special-cased register lives in 0x40-0x1FF or 0x1800-0x27FF
+#define MEM_FASTSAFE(c) (!(((c) >= 0x40 && (c) < 0x200) || ((c) >= 0x1800 && (c) < 0x2800)))
+_Static_assert(MEM_FASTSAFE(INPT0) && MEM_FASTSAFE(INPT1) && MEM_FASTSAFE(INPT2) && MEM_FASTSAFE(INPT3) &&
+               MEM_FASTSAFE(INPT4) && MEM_FASTSAFE(INPT5) && MEM_FASTSAFE(BACKGRND) && MEM_FASTSAFE(CHARBASE) &&
+               MEM_FASTSAFE(AUDC0) && MEM_FASTSAFE(AUDC1) && MEM_FASTSAFE(AUDF0) && MEM_FASTSAFE(AUDF1) &&
+               MEM_FASTSAFE(AUDV0) && MEM_FASTSAFE(AUDV1) && MEM_FASTSAFE(WSYNC) && MEM_FASTSAFE(SWCHA) &&
+               MEM_FASTSAFE(SWCHB) && MEM_FASTSAFE(TIM1T | 0x8) && MEM_FASTSAFE(TIM8T | 0x8) &&
+               MEM_FASTSAFE(TIM64T | 0x8) && MEM_FASTSAFE(T1024T | 0x8) && MEM_FASTSAFE(TIM1T) &&
+               MEM_FASTSAFE(TIM8T) && MEM_FASTSAFE(TIM64T) && MEM_FASTSAFE(T1024T),
+               "memory_Write() fast path assumes these registers are outside the RAM pages");
+
 byte  memory_ram[MEMORY_SIZE] ALIGN(32) = {0};
-byte  maria_cache[32]  __attribute__((section(".dtcm"))) = {0};
-u8    is_memory_writable[256] __attribute__((section(".dtcm")));
-u32   snes_bit_pos = 0;
-u8    bHSC_dirty = 0;
-u8    bINPTCTRL_locked = 0;
+
+byte  maria_cache[32]           __attribute__((section(".dtcm"))) = {0};
+u8    is_memory_writable[256]   __attribute__((section(".dtcm")));
+
+// ----------------------------------------------------------------------------
+// Pages where memory_Read() must call memory_Read_Slower():
+//   0x02xx = RIOT INTIM/INTFLG (0x284-0x287)   0x04xx = POKEY @450 (0x440-0x47F)
+//   0x08xx = POKEY @800                         0x40xx = POKEY @4000
+// Every other page is a plain memory_ram[] read.  memory_Read() in Memory.h becomes:
+//     if (unlikely(memory_read_slow[address >> 8])) return memory_Read_Slower(address);
+//     return memory_ram[address];
+// ----------------------------------------------------------------------------
+u8    memory_read_slow[256] __attribute__((section(".dtcm"))) = { [0x02]=1, [0x04]=1, [0x08]=1, [0x40]=1 };
+u32   snes_bit_pos          __attribute__((section(".dtcm"))) = 0;
+u8    bHSC_dirty            __attribute__((section(".dtcm"))) = 0;
+u8    bINPTCTRL_locked      __attribute__((section(".dtcm"))) = 0;
 
 // ----------------------------------------------------------------------------
 // Reset
@@ -66,6 +89,8 @@ void memory_Reset()
 ITCM_CODE byte memory_Read_Slower(word address)
 {
     extern u8 write_only_pokey_at_4000;
+
+    if(!memory_read_slow[address >> 8]) return memory_ram[address];   // plain RAM/ROM page caught by the coarse mask
 
     if((address & 0xFFFC) == 0x284)
     {
@@ -105,6 +130,52 @@ ITCM_CODE void memory_Write(word address, byte data)
 {
     extern u32 bg32, maria_charbase;
     extern u8 bg8;
+
+    // ------------------------------------------------------------------------------------------
+    // Fast path for the pages that hold nothing but RAM (and its mirrors):
+    //     0x0040-0x00FF zero page   0x0120-0x01FF stack   0x1800-0x27FF main RAM
+    // None of these can be hit by POKEY or any TIA/MARIA/RIOT write register, so we can skip
+    // the POKEY test, the register switch() and the maria_cache test and do exactly what the
+    // generic path would have done.  Anything we don't fully handle falls through unchanged.
+    // ------------------------------------------------------------------------------------------
+    {
+        extern byte banksets_memory[];
+        extern u16 banksets_mask;
+        u32 page = address >> 8;
+        if (page <= 1 || (page - 0x18) <= 0x0F)
+        {
+            if (is_memory_writable[page])
+            {
+                if(!(address & banksets_mask)) banksets_memory[address] = data;   // same as the generic path
+
+                if (page == 0)
+                {
+                    if (address >= 0x40)
+                    {
+                        memory_ram[address] = data;
+                        memory_ram[address | 0x2000] = data;                      // Mirror UP
+                        return;
+                    }
+                    // 0x00-0x3F is TIA/MARIA: generic path below
+                }
+                else if (page == 1)
+                {
+                    if (address >= 0x120)                                          // 0x100-0x11F mirrors INPTCTRL: generic path
+                    {
+                        memory_ram[address] = data;
+                        if (address >= 0x140) memory_ram[address | 0x2000] = data; // Mirror UP
+                        return;
+                    }
+                }
+                else
+                {
+                    memory_ram[address] = data;
+                    if ((page - 0x20) <= 1 && (address & 0xFF) >= 0x40) memory_ram[address & 0x01FF] = data;  // Mirror DOWN
+                    return;
+                }
+            }
+        }
+    }
 
     if(unlikely(myCartInfo.pokeyType))
     {
